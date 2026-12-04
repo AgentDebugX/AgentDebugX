@@ -13,8 +13,17 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, cast
 
 from agentdebug.ingest.adapters.base import AdapterStatus, FrameworkAdapter
-from agentdebug.schema import AgentTrajectory, EventType
+from agentdebug.schema import AgentEvent, AgentTrajectory, EventType
 from agentdebug.ingest.recorder import AgentDebug
+
+#: Callback metadata LangGraph sets on every run inside a node. Kept on events so a
+#: step can be mapped to the checkpoint taken before it (``langgraph_step - 1``).
+_LANGGRAPH_KEYS = (
+    'thread_id',
+    'langgraph_node',
+    'langgraph_step',
+    'langgraph_checkpoint_ns',
+)
 
 
 def _load_base_callback_handler() -> type:
@@ -26,6 +35,16 @@ def _load_base_callback_handler() -> type:
             'Install with `pip install langchain-core`.'
         ) from exc
     return cast(type, BaseCallbackHandler)
+
+
+def _langgraph_metadata(callback_metadata: Any) -> Dict[str, Any]:
+    if not isinstance(callback_metadata, dict):
+        return {}
+    return {
+        key: callback_metadata[key]
+        for key in _LANGGRAPH_KEYS
+        if key in callback_metadata
+    }
 
 
 class LangChainCallbackAdapter:
@@ -40,6 +59,12 @@ class LangChainCallbackAdapter:
     >>> handler = LangChainCallbackAdapter(debugger, trajectory)
     >>> graph.invoke(state, config={'callbacks': [handler]})
     >>> debugger.finish_trace(trajectory, success=True)
+
+    Events carry the LangGraph metadata of their run (``thread_id``,
+    ``langgraph_node``, ``langgraph_step``, ``langgraph_checkpoint_ns``) when
+    LangGraph sets it. ``record_node_runs=True`` also records every node run as
+    one ``agent.step`` event, input then output or error, so a node that makes
+    no llm or tool call still has an event.
     """
 
     framework = 'langgraph'
@@ -48,8 +73,17 @@ class LangChainCallbackAdapter:
     _trajectory: AgentTrajectory
     _step_counter: int
     _top_level_runs: set
+    _record_node_runs: bool
+    _node_events: Dict[str, AgentEvent]
+    _graph_metadata: Dict[str, Dict[str, Any]]
 
-    def __new__(cls, debugger: AgentDebug, trajectory: AgentTrajectory) -> Any:
+    def __new__(
+        cls,
+        debugger: AgentDebug,
+        trajectory: AgentTrajectory,
+        *,
+        record_node_runs: bool = False,
+    ) -> Any:
         base = _load_base_callback_handler()
         # Dynamically build a subclass of BaseCallbackHandler whose hooks call
         # our recording functions. We keep the implementation here to avoid a
@@ -74,11 +108,14 @@ class LangChainCallbackAdapter:
                 'on_retriever_error': cls._on_retriever_error,
                 '_step_counter': 0,
                 '_top_level_runs': set(),
+                '_node_events': {},
+                '_graph_metadata': {},
             },
         )
         inst = impl()
         inst._debugger = debugger
         inst._trajectory = trajectory
+        inst._record_node_runs = record_node_runs
         return inst
 
     # ------------- hook implementations -------------
@@ -100,12 +137,20 @@ class LangChainCallbackAdapter:
         error: Optional[str] = None,
         parent_event_id: Optional[str] = None,
         run_id: Optional[Any] = None,
+        callback_metadata: Optional[Dict[str, Any]] = None,
         **metadata: Any,
-    ) -> None:
+    ) -> AgentEvent:
         meta: Dict[str, Any] = dict(metadata)
         if run_id is not None:
             meta['run_id'] = str(run_id)
-        handler._debugger.record_event(
+            # Only start callbacks carry metadata: remember it per run so the
+            # matching end event is tied to the same node run.
+            meta.update(
+                handler._graph_metadata.setdefault(
+                    str(run_id), _langgraph_metadata(callback_metadata)
+                )
+            )
+        return handler._debugger.record_event(
             handler._trajectory,
             event_type=event_type,
             agent_name=agent_name,
@@ -126,7 +171,27 @@ class LangChainCallbackAdapter:
         self, serialized, inputs, *, run_id, parent_run_id=None, **kwargs
     ):
         if parent_run_id:
-            return  # inner node — state already captured by llm/tool events
+            node = (kwargs.get('metadata') or {}).get('langgraph_node')
+            if (
+                not self._record_node_runs
+                or str(parent_run_id) not in self._top_level_runs
+                or not node
+                or str(node).startswith('__')
+            ):
+                return  # captured by the llm/tool events inside it
+            # A direct child of the graph run is one LangGraph node run: the unit a
+            # checkpoint can be replayed from. Its output arrives in _on_chain_end.
+            self._node_events[str(run_id)] = LangChainCallbackAdapter._record(
+                self,
+                event_type=EventType.AGENT_STEP,
+                agent_name=str(node),
+                module='planning',
+                input=inputs,
+                run_id=run_id,
+                callback_metadata=kwargs.get('metadata'),
+                event_class='_on_node_start',
+            )
+            return
         self._top_level_runs.add(str(run_id))
         LangChainCallbackAdapter._record(
             self,
@@ -135,10 +200,15 @@ class LangChainCallbackAdapter:
             module='planning',
             input=inputs,
             run_id=run_id,
+            callback_metadata=kwargs.get('metadata'),
             event_class='_on_chain_start'
         )
 
     def _on_chain_end(self, outputs, *, run_id, **kwargs):  # type: ignore[no-untyped-def]
+        node_event = self._node_events.pop(str(run_id), None)
+        if node_event is not None:
+            node_event.output = outputs
+            return
         if str(run_id) not in self._top_level_runs:
             return
         LangChainCallbackAdapter._record(
@@ -152,6 +222,15 @@ class LangChainCallbackAdapter:
         )
 
     def _on_chain_error(self, error, *, run_id, **kwargs):  # type: ignore[no-untyped-def]
+        node_event = self._node_events.pop(str(run_id), None)
+        if node_event is not None:
+            # interrupt() and Command(graph=PARENT) unwind a node through
+            # GraphBubbleUp: control flow, not a failure of the node.
+            if not any(
+                cls.__name__ == 'GraphBubbleUp' for cls in type(error).__mro__
+            ):
+                node_event.error = str(error)
+            return
         if str(run_id) not in self._top_level_runs:
             return
         LangChainCallbackAdapter._record(
@@ -174,6 +253,7 @@ class LangChainCallbackAdapter:
             module='action',
             input=input_str,
             run_id=run_id,
+            callback_metadata=kwargs.get('metadata'),
             event_class='_on_tool_start'
         )
 
@@ -209,6 +289,7 @@ class LangChainCallbackAdapter:
             module='planning',
             input=prompts,
             run_id=run_id,
+            callback_metadata=kwargs.get('metadata'),
             event_class='_on_llm_start'
         )
 
@@ -266,6 +347,7 @@ class LangChainCallbackAdapter:
             module='memory',
             input=query,
             run_id=run_id,
+            callback_metadata=kwargs.get('metadata'),
             event_class='_on_retriever_start'
         )
 
